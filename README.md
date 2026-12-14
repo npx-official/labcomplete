@@ -98,6 +98,3 @@ labcomplete --install-completion   # optional: alias + bash tab-completion
 
 Requires Python 3.9+. No network calls, no telemetry.
 Authorised labs and scoped engagements only.
-
-Background research (lab needs, forum pain points, tool comparison):
-[LAB-NEEDS.md](LAB-NEEDS.md).
