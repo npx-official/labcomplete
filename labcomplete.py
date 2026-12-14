@@ -31,15 +31,118 @@ import argparse
 import difflib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 VARS_PATH = Path.home() / ".labcomplete_vars.json"
 HISTORY_PATH = Path.home() / ".labcomplete_history.log"
+
+# --------------------------------------------------------------------------
+# Terminal styling (ANSI). Active only on a real TTY; NO_COLOR disables.
+# --------------------------------------------------------------------------
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+RESET = "\033[0m"
+BOLD, DIM = "1", "2"
+RED, GREEN, YELLOW, BLUE, MAGENTA, CYAN = "31", "32", "33", "34", "35", "36"
+
+CAT_COLORS = {
+    "recon": CYAN,
+    "web": GREEN,
+    "ad": MAGENTA,
+    "linux": YELLOW,
+    "windows": BLUE,
+    "post": RED,
+    "cracking": "35",
+    "misc": DIM,
+    "custom": "36",
+}
+
+
+def c(code: str, s: str) -> str:
+    return f"\033[{code}m{s}{RESET}" if USE_COLOR else s
+
+
+def bold(s: str) -> str:
+    return c(BOLD, s)
+
+
+def dim(s: str) -> str:
+    return c(DIM, s)
+
+
+def cat_chip(cat: str) -> str:
+    return c(CAT_COLORS.get(cat, CYAN), f"[{cat:<8s}]")
+
+
+def highlight_vars(text: str, vars_: dict) -> str:
+    if not USE_COLOR:
+        return text
+    # single-pass substitution of long values only (>=4 chars): IP, domain,
+    # user, paths. Short values (PORT=80, MODE=0) would corrupt other text.
+    vals = sorted({str(v) for v in vars_.values() if len(str(v).strip()) >= 4},
+                  key=len, reverse=True)
+    if not vals:
+        return text
+    pat = re.compile("|".join(map(re.escape, vals)))
+    return pat.sub(lambda m: c(YELLOW, m.group(0)), text)
+
+
+@contextmanager
+def spinner(label: str):
+    """Tiny braille spinner while a quick check runs (TTY only)."""
+    if not USE_COLOR:
+        yield
+        return
+    stop = threading.Event()
+
+    def spin() -> None:
+        frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+        i = 0
+        while not stop.is_set():
+            sys.stdout.write(f"\r{c(CYAN, frames[i % len(frames)])} {label}   ")
+            sys.stdout.flush()
+            i += 1
+            time.sleep(0.08)
+
+    t = threading.Thread(target=spin, daemon=True)
+    t.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        t.join(timeout=1)
+        sys.stdout.write("\r" + " " * (len(label) + 6) + "\r")
+        sys.stdout.flush()
+
+
+def banner(vars_: dict) -> None:
+    if not USE_COLOR:
+        print("labcomplete — authorised labs only. Type to search (Tab completes), "
+              "'vars' shows variables, 'history' shows your log, 'quit' exits.\n")
+        return
+    width = 68
+    favs = len(load_favs())
+    ip = vars_.get("IP") or "no target set"
+    lines = [
+        f"{bold('LABCOMPLETE')}  {dim('terminal autocomplete for authorised labs')}",
+        dim("─" * width),
+        f"  {c(CYAN, str(len(COMMANDS)))} commands   "
+        f"{c(MAGENTA, str(favs))} favorites   "
+        f"target: {c(YELLOW, str(ip))}",
+        dim("  type to fuzzy-search · Tab completes · 'vars' variables · 'history' log · 'quit' exits"),
+    ]
+    print("╭" + "─" * width + "╮")
+    for ln in lines:
+        plain_len = len(re.sub(r"\033\[[0-9;]*m", "", ln))
+        print(ln + " " * max(0, width - plain_len) + "│")
+    print("╰" + "─" * width + "╯\n")
 
 # --------------------------------------------------------------------------
 # Command library. Templates use {IP} {DOMAIN} {PORT} {USER} {PASS} {LIST} {HASH}.
@@ -292,8 +395,9 @@ def search(query: str, cat: str | None = None, limit: int = 8) -> list[dict]:
 
 
 def print_entry(i: int, entry: dict, vars_: dict) -> None:
-    print(f"  {i}. [{entry['cat']:8s}] {entry['title']}  ({entry['tool']})")
-    print(f"     {render(entry['cmd'], vars_)}")
+    star = c(YELLOW, " ★") if entry["title"] in FAVS else ""
+    print(f"  {c(CYAN, bold(str(i)))}. {cat_chip(entry['cat'])} {bold(entry['title'])}  {dim('(' + entry['tool'] + ')')}{star}")
+    print(f"     {highlight_vars(render(entry['cmd'], vars_), vars_)}")
 
 
 # ---------------------------------------------------------------- actions ----
@@ -321,9 +425,10 @@ def choose_action(entry: dict, vars_: dict) -> str:
     save_vars(vars_)
     rendered = render(entry["cmd"], vars_)
     warn_wordlist(vars_)
-    print(f"\n  [{entry['cat']}] {entry['title']}")
-    print(f"  $ {rendered}\n")
-    print("  c=copy  e=edit in $EDITOR  r=run (asks first)  f=favorite  s=save to log  b=back  q=quit")
+    print(f"\n  {cat_chip(entry['cat'])} {bold(entry['title'])}")
+    print(f"  {c(GREEN, bold('$'))} {highlight_vars(rendered, vars_)}\n")
+    print(f"  {c(CYAN, 'c')}=copy  {c(CYAN, 'e')}=edit in $EDITOR  {c(CYAN, 'r')}=run (asks first)  "
+          f"{c(CYAN, 'f')}=favorite  {c(CYAN, 's')}=save to log  {c(CYAN, 'b')}=back  {c(CYAN, 'q')}=quit")
     while True:
         try:
             choice = input("  action> ").strip().lower()
@@ -331,7 +436,7 @@ def choose_action(entry: dict, vars_: dict) -> str:
             return "q"
         if choice == "c":
             ok = copy_clipboard(rendered)
-            print("  copied to clipboard." if ok else f"  (no clipboard tool — copy this:\n  {rendered})")
+            print(c(GREEN, "  ✓ copied to clipboard.") if ok else f"  (no clipboard tool — copy this:\n  {rendered})")
             log_action("copy", entry, rendered)
             return "b"
         if choice == "e":
@@ -346,11 +451,12 @@ def choose_action(entry: dict, vars_: dict) -> str:
         if choice == "r":
             ip = str(vars_.get("IP", "")).strip()
             if ip and shutil.which("ping"):
-                probe = subprocess.run(["ping", "-c", "1", "-W", "1", ip],
-                                       capture_output=True, text=True)
+                with spinner(f"checking {ip} ..."):
+                    probe = subprocess.run(["ping", "-c", "1", "-W", "1", ip],
+                                           capture_output=True, text=True)
                 if probe.returncode != 0:
-                    print(f"  ! pre-check: {ip} did not answer ping "
-                        "(host-only lab net? ICMP filtered? — continuing anyway if you confirm)")
+                    print(c(YELLOW, f"  ! pre-check: {ip} did not answer ping "
+                        "(host-only lab net? ICMP filtered? — continuing anyway if you confirm)"))
             confirm = input(f"  run this now? [y/N] ").strip().lower()
             if confirm == "y":
                 print("  running (Ctrl+C to stop)...")
@@ -366,15 +472,15 @@ def choose_action(entry: dict, vars_: dict) -> str:
             title = entry["title"]
             if title in FAVS:
                 FAVS.discard(title)
-                print("  removed from favorites.")
+                print(dim("  removed from favorites."))
             else:
                 FAVS.add(title)
-                print("  added to favorites (boosted in search, list with 'favs').")
+                print(c(YELLOW, "  ★ added to favorites (boosted in search, list with 'favs')."))
             save_favs(FAVS)
             return "b"
         if choice == "s":
             log_action("save", entry, rendered)
-            print(f"  saved to {HISTORY_PATH}")
+            print(c(GREEN, f"  ✓ saved to {HISTORY_PATH}"))
             return "b"
         if choice == "b":
             return "b"
@@ -408,11 +514,10 @@ def setup_readline() -> None:
 def interactive() -> int:
     vars_ = load_vars()
     setup_readline()
-    print("labcomplete — authorised labs only. Type to search (Tab completes), "
-          "'vars' shows variables, 'history' shows your log, 'quit' exits.\n")
+    banner(vars_)
     while True:
         try:
-            query = input("lab> ").strip()
+            query = input(c(CYAN, bold("lab> "))).strip()
         except (EOFError, KeyboardInterrupt):
             print("\nbye.")
             return 0
@@ -448,6 +553,7 @@ def interactive() -> int:
             print("  no matches — try fewer words or a tool name (nmap, ffuf, smb...).")
             continue
         print()
+        print(dim(f"  ── {len(results)} match(es) for {query!r} " + "─" * max(0, 40 - len(query))))
         for i, entry in enumerate(results, 1):
             print_entry(i, entry, vars_)
         pick = input("\n  pick number (Enter = first, b = back)> ").strip().lower()
@@ -552,6 +658,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.save_prev is not None:
         return save_prev(args.save_prev or None)
     if args.list:
+        print(bold(f"── Command library ({len(COMMANDS)} templates) ──"))
         for i, entry in enumerate(COMMANDS, 1):
             if args.cat and entry["cat"] != args.cat:
                 continue

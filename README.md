@@ -29,6 +29,9 @@ log it without leaving the terminal.
   `~/.labcomplete_history.log` — reproducible notes for your report.
 - **Wordlist check**: warns when the configured `$LIST` path does not exist
   on this machine and suggests wordlists that do.
+- **Colored terminal UI**: framed banner, per-category colors, highlighted
+  variables and a spinner for target checks — auto-disabled when piped
+  or when `NO_COLOR` is set.
 
 ## How it helps you in the lab
 
